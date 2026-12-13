@@ -118,6 +118,33 @@ FOAM exiting
     assert any("nan" in a for a in rep["alarms"])
 
 
+def _log_state(lines: list[str]) -> str:
+    data = logs.LogData()
+    for line in lines:
+        data.feed(line)
+    data.finish()
+    return logs.summarize(data)["state"]
+
+
+def test_fpe_trapping_header_is_not_a_crash():
+    steps = [
+        "Time = 1",
+        "smoothSolver:  Solving for Ux, Initial residual = 1, Final residual = 0.05, No Iterations 1",
+        "ExecutionTime = 0.1 s  ClockTime = 0 s",
+    ]
+    for header in (
+        "trapFpe: Floating point exception trapping enabled (FOAM_SIGFPE).",  # every openfoam.com log
+        "trapFpe: Floating point exception trapping - not supported on this platform",
+        "sigFpe : Enabling floating point exception trapping (FOAM_SIGFPE).",  # openfoam.org
+    ):
+        assert _log_state([header, *steps, "End"]) == "finished"
+    for crash in (
+        "#1  Foam::sigFpe::sigHandler(int) at ??:?",
+        "mpirun noticed that process rank 0 with PID 0 on node localhost exited on signal 8 (Floating point exception).",
+    ):
+        assert _log_state(["trapFpe: Floating point exception trapping enabled (FOAM_SIGFPE).", *steps, crash]) == "crashed"
+
+
 def test_courant_and_deltat():
     data = logs.LogData()
     for line in [

@@ -26,7 +26,7 @@ Existing servers wrap a handful of hard-coded scenarios. This one exposes **gene
 | Results | Field statistics straight from ASCII **or binary** field files; postProcessing tables with text and vector columns |
 | Discoverability | `foam_reference` lists valid BCs, models, function objects, solvers via `foamToC`; `list_tutorials(contains=…)` finds working examples of any keyword |
 | Every client | `openfoam-mcp install` configures Claude Code, Codex, Gemini CLI, Cursor, VS Code, Windsurf, Claude Desktop and opencode — including **Windows clients talking to OpenFOAM in WSL** |
-| Token-frugal | Compact JSON, elided field lists, sampled tables, grouped outputs; 25 tools |
+| Token-frugal | Compact JSON, elided field lists, sampled tables, grouped outputs; 27 tools |
 
 ## Install
 

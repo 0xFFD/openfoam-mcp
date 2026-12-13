@@ -49,6 +49,7 @@ def fake_install(tmp_path):
     (root / "tutorials" / "demo" / "system").mkdir(parents=True)
     (root / "tutorials" / "demo" / "system" / "controlDict").write_text("solver demo;\n")
     (root / "etc" / "bashrc").write_text(
+        f'echo "[$*]" >> "{root}/sourced_with"\n'
         f"export WM_PROJECT_DIR={root}\nexport WM_PROJECT_VERSION=99\nexport FOAM_APPBIN={appbin}\n"
         f"export FOAM_TUTORIALS={root}/tutorials\nexport PATH={appbin}:$PATH\n"
     )
@@ -58,9 +59,19 @@ def fake_install(tmp_path):
     return root
 
 
+def sourced_with(install: Path) -> list[str]:
+    """The arguments the fake bashrc saw, one entry per time it was sourced.
+
+    The server must pass none: openfoam.com's etc/config.sh/setup evaluates them as settings or files to
+    source, so the bashrc's own path makes it source itself until bash crashes (issue #1).
+    """
+    return (install / "sourced_with").read_text().splitlines()
+
+
 def test_source_bashrc_portable(fake_install):
     env = source_bashrc(str(fake_install / "etc" / "bashrc"))
     assert env["WM_PROJECT_VERSION"] == "99"
+    assert sourced_with(fake_install) == ["[]"]
 
 
 def test_launcher(fake_install, tmp_path):
@@ -123,6 +134,10 @@ def test_container_runner(fake_install, fake_docker, tmp_path):
     assert "fakeSolver" in foam.apps
     res = foam.run_app("fakeSolver", ["0"], cwd=tmp_path)
     assert "running 0" in res.stdout
+    assert runner.which("fakeSolver") == foam.apps["fakeSolver"]
+    # Commands get their arguments verbatim; the bashrc sourced before them gets none.
+    assert foam.run(["printf", "<%s>", "a b", "x=1", ""], cwd=tmp_path).stdout == "<a b><x=1><>"
+    assert sourced_with(fake_install) == ["[]"] * 4  # load_env, run_app, which, run
     # tutorials are mirrored to a host cache
     assert (foam.tutorials / "demo" / "system" / "controlDict").is_file()
     assert foam.tutorials.is_relative_to(tmp_path / "cache")

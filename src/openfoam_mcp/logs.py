@@ -19,7 +19,8 @@ _DELTAT = re.compile(r"^deltaT = (\S+)")
 _CONVERGED = re.compile(r"^(\w+) solution converged in (\S+) iterations")
 _FATAL_START = re.compile(r"--> FOAM FATAL (?:IO )?ERROR")
 _WARNING = re.compile(r"--> FOAM Warning")
-_FPE = re.compile(r"Floating point exception|sigFpe::sigHandler|Segmentation fault|sigSegv::sigHandler")
+# The lookahead skips openfoam.com's log header line "trapFpe: Floating point exception trapping enabled (FOAM_SIGFPE)."
+_FPE = re.compile(r"Floating point exception(?! trapping)|sigFpe::sigHandler|Segmentation fault|sigSegv::sigHandler")
 
 
 def _float(s: str) -> float:

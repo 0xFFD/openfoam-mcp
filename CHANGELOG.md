@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- OpenFOAM's `etc/bashrc` is now sourced without positional arguments. It used to see the server's own
+  arguments, which openfoam.com's `etc/config.sh/setup` evaluates as settings and files to source: the bashrc's
+  own path among them made it source itself until bash crashed, so auto-detection and `--bashrc` failed with
+  "WM_PROJECT_DIR unset" (exit 139). In container mode a command's own arguments no longer reach the bashrc
+  either ([#1](https://github.com/0xFFD/openfoam-mcp/issues/1)).
+- Successful openfoam.com runs are no longer reported as `crashed`: the log header line "trapFpe: Floating point
+  exception trapping enabled (FOAM_SIGFPE)." was taken for a floating point exception ([#1](https://github.com/0xFFD/openfoam-mcp/issues/1)).
 - `clean_case` no longer deletes `processor*` directories that hold a mesh or results that were never
   reconstructed (e.g. after parallel `snappyHexMesh`); pass `discard_processor_data=true` to override.
 - Job reports warn when an application only prints a "superseded" or "deprecated" notice and exits

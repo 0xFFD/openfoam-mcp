@@ -51,6 +51,12 @@ _EXTRA_PATH = ["/opt/homebrew/bin", "/usr/local/bin", "/Applications/Docker.app/
 _SCRIPT_NAME = re.compile(r"^All[A-Za-z0-9_.-]*$")
 _ENV_DUMP = "import json, os; print('OFMCP_ENV' + json.dumps(dict(os.environ)))"
 
+# Shell prologue: source the OpenFOAM bashrc given as $1, leaving the remaining arguments in "$@" for what follows.
+# The bashrc must not see them. Both flavours record them in FOAM_SETTINGS and `eval "export ..."` each `name=value`
+# one; openfoam.com's etc/config.sh/setup also sources each one that is a file, so the bashrc's own path makes it
+# source itself until bash segfaults and a case's Allrun would run during setup. The helper variables are not exported.
+_SOURCE_RC = '_ofmcp_rc=$1; shift; _ofmcp_argv=("$@"); set --; source "$_ofmcp_rc" >/dev/null 2>&1; set -- "${_ofmcp_argv[@]}"; '
+
 
 def _version_key(path: str) -> tuple:
     nums = re.findall(r"\d+", path)
@@ -94,7 +100,7 @@ def _parse_env_dump(text: str, origin: str) -> dict[str, str]:
 def source_bashrc(bashrc: str) -> dict[str, str]:
     """Environment produced by sourcing an OpenFOAM bashrc (portable: no GNU `env -0` needed)."""
     proc = subprocess.run(
-        ["bash", "-c", 'source "$1" >/dev/null 2>&1; exec "$2" -c "$3"', "_", bashrc, sys.executable, _ENV_DUMP],
+        ["bash", "-c", _SOURCE_RC + 'exec "$1" -c "$2"', "_", bashrc, sys.executable, _ENV_DUMP],
         capture_output=True, text=True, timeout=120,
     )
     return _parse_env_dump(proc.stdout, f"Sourcing {bashrc}")
@@ -165,7 +171,7 @@ class ContainerRunner:
     """
 
     kind = "container"
-    _EXEC = 'rc=$1; pf=$2; shift 2; source "$rc" >/dev/null 2>&1; [ -n "$pf" ] && echo $$ > "$pf"; exec "$@"'
+    _EXEC = _SOURCE_RC + '[ -n "$1" ] && echo $$ > "$1"; shift; exec "$@"'  # args: bashrc, pidfile or "", argv
 
     def __init__(self, cli: str, container: str, bashrc: str, image: str | None = None):
         self.cli = cli
@@ -187,7 +193,7 @@ class ContainerRunner:
                               capture_output=True, text=True, errors="replace", timeout=timeout)
 
     def load_env(self) -> dict[str, str]:
-        p = self.exec_sh('source "$1" >/dev/null 2>&1; env -0', self.bashrc)
+        p = self.exec_sh(_SOURCE_RC + "env -0", self.bashrc)
         env = {}
         for item in p.stdout.split("\0"):
             if "=" in item:
@@ -207,7 +213,7 @@ class ContainerRunner:
         return apps
 
     def which(self, name: str) -> str | None:
-        p = self.exec_sh('source "$1" >/dev/null 2>&1; command -v "$2"', self.bashrc, name)
+        p = self.exec_sh(_SOURCE_RC + 'command -v "$1"', self.bashrc, name)
         return p.stdout.strip() or None
 
     def kill_job(self, pidfile: str | None, sig: str) -> None:

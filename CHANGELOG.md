@@ -5,6 +5,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- macOS, and cases on a Windows drive in WSL: particle data computed in parallel counted as not reconstructed for ever, as the
+  disk also finds `lagrangian` under the name `Lagrangian`, so that `clean_case` and a new decomposition were refused.
+
 ## [0.3.0] - 2026-12-24
 
 Five new tools, parallel runs that do not lose or ignore data, and many corrections on both OpenFOAM lines.

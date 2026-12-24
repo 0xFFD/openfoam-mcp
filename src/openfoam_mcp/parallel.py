@@ -232,9 +232,9 @@ def _divided_data(procs: list[Path], t: str) -> dict[str, Path]:
     out = _data(first / t)
     regions = ["", *(f"{r}/" for d in _mesh_dirs(first) if (r := _region_of(d)))]
     for p in others:
-        for sub in (f"{r}{kind}" for r in regions for kind in ("lagrangian", "Lagrangian")):
-            for name, path in _data(p / t / sub).items():
-                out.setdefault(f"{sub}/{name}", path)
+        for folder in (d for r in regions for d in (p / t / r).glob("[lL]agrangian")):  # as it is spelt: some disks ignore case
+            for name, path in _data(folder).items():
+                out.setdefault(f"{folder.relative_to(p / t).as_posix()}/{name}", path)
     return out
 
 

@@ -9,6 +9,21 @@ from pathlib import Path
 
 from . import __version__
 from .config import Settings
+from .paths import from_windows
+
+
+def _path(value: str) -> str:
+    """An absolute path, from a relative, `~` or Windows one."""
+    return str(Path(from_windows(value)).expanduser().absolute())
+
+
+def _program(value: str) -> str:
+    """Like _path, but leaves bare command names (found on PATH) alone."""
+    return _path(value) if "/" in value or "\\" in value else value
+
+
+# An image name may contain a slash too, but is no path.
+_BACKEND = (("launcher", _program), ("container", str), ("container_image", str), ("container_cli", _program))
 
 
 def _server_options(p: argparse.ArgumentParser) -> None:
@@ -29,18 +44,18 @@ def _server_options(p: argparse.ArgumentParser) -> None:
 def _settings(ns: argparse.Namespace) -> Settings:
     s = Settings.from_env()
     if ns.workspace:
-        s.workspace = Path(ns.workspace).expanduser().resolve()
+        s.workspace = Path(_path(ns.workspace))
     if ns.root:
-        s.extra_roots += [Path(r).expanduser().resolve() for r in ns.root]
+        s.extra_roots += [Path(_path(r)) for r in ns.root]
     if ns.bashrc:
-        s.bashrc = ns.bashrc
-    for key in ("launcher", "container", "container_image", "container_cli"):
+        s.bashrc = _path(ns.bashrc)
+    for key, convert in _BACKEND:
         if getattr(ns, key):
-            setattr(s, key, getattr(ns, key))
+            setattr(s, key, convert(getattr(ns, key)))
     if ns.paraview_python:
-        s.paraview_python = ns.paraview_python
+        s.paraview_python = _program(ns.paraview_python)
     if ns.gpu_python:
-        s.gpu_python = ns.gpu_python
+        s.gpu_python = _program(ns.gpu_python)
     if ns.no_scripts:
         s.allow_scripts = False
     if ns.wait_seconds is not None:
@@ -52,18 +67,18 @@ def _forward(ns: argparse.Namespace) -> list[str]:
     """Server options to bake into client configs."""
     out: list[str] = []
     if ns.workspace:
-        out += ["--workspace", str(Path(ns.workspace).expanduser().resolve())]
+        out += ["--workspace", _path(ns.workspace)]
     for r in ns.root:
-        out += ["--root", str(Path(r).expanduser().resolve())]
+        out += ["--root", _path(r)]
     if ns.bashrc:
-        out += ["--bashrc", ns.bashrc]
-    for key in ("launcher", "container", "container_image", "container_cli"):
+        out += ["--bashrc", _path(ns.bashrc)]
+    for key, convert in _BACKEND:
         if getattr(ns, key):
-            out += ["--" + key.replace("_", "-"), getattr(ns, key)]
+            out += ["--" + key.replace("_", "-"), convert(getattr(ns, key))]
     if ns.paraview_python:
-        out += ["--paraview-python", ns.paraview_python]
+        out += ["--paraview-python", _program(ns.paraview_python)]
     if ns.gpu_python:
-        out += ["--gpu-python", ns.gpu_python]
+        out += ["--gpu-python", _program(ns.gpu_python)]
     if ns.no_scripts:
         out.append("--no-scripts")
     if ns.wait_seconds is not None:
@@ -85,6 +100,7 @@ def cmd_serve(ns: argparse.Namespace) -> int:
 def cmd_doctor(ns: argparse.Namespace) -> int:
     from .errors import FoamError
     from .foam import FoamEnv
+    from .paths import new_case_name
     from .render import ParaView
 
     s = _settings(ns)
@@ -131,8 +147,9 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
         probe = s.workspace / ".write-test"
         probe.write_text("x")
         probe.unlink()
+        new_case_name(s.workspace)
         line("ok", "workspace", str(s.workspace))
-    except OSError as e:
+    except (OSError, FoamError) as e:
         ok = False
         line("FAIL", "workspace", f"{s.workspace}: {e}")
     print(f"[{'ok' if os.cpu_count() else '?':^4}] cpus: {os.cpu_count()}")
@@ -196,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name, help=help_)
         _server_options(p)
         p.add_argument("--client", help="Comma-separated: claude-code,codex,gemini,cursor,windsurf,vscode,claude-desktop,opencode.")
-        p.add_argument("--dry-run", action="store_true", help="Print what would be written.")
+        p.add_argument("--dry-run", action="store_true", help="Only print what would change.")
         p.add_argument("--force", action="store_true", help="Configure named clients even if not detected.")
 
     p = sub.add_parser("gpu-setup", help="Create the GPU engine environment (XLB + JAX CUDA + Warp).")

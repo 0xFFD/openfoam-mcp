@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import gzip
 import re
 from pathlib import Path
 
 from . import dictparse
 
 
-def polymesh_dir(case_dir: Path, region: str | None = None) -> Path:
-    base = case_dir / "constant"
+def polymesh_dir(case_dir: Path, region: str | None = None, at: str = "constant") -> Path:
+    base = case_dir / at
     return base / region / "polyMesh" if region else base / "polyMesh"
 
 
-def read_boundary(case_dir: Path, region: str | None = None) -> list[dict] | None:
-    """Patches from constant/polyMesh/boundary as [{name, type, nFaces, ...}]."""
-    path = polymesh_dir(case_dir, region) / "boundary"
+def read_boundary(case_dir: Path, region: str | None = None, at: str = "constant") -> list[dict] | None:
+    """Patches from constant/polyMesh/boundary (or that of a time) as [{name, type, nFaces, ...}]."""
+    path = polymesh_dir(case_dir, region, at) / "boundary"
     if not path.is_file():
         return None
-    text = path.read_text(errors="replace")
+    return _patches(path.read_text(errors="replace"))
+
+
+def _patches(text: str) -> list[dict] | None:
     body = re.sub(r"FoamFile\s*\{.*?\}", "", text, count=1, flags=re.S)
     start, end = body.find("("), body.rfind(")")
     if start < 0 or end < 0:
@@ -37,16 +41,77 @@ def read_boundary(case_dir: Path, region: str | None = None) -> list[dict] | Non
     return out
 
 
-def mesh_size(case_dir: Path, region: str | None = None) -> dict | None:
+def match(name: str, keys, groups: list[str] = ()) -> str | None:
+    """The entry that applies to `name`: exact, then patch group, then the last matching quoted pattern."""
+    if name in keys:
+        return name
+    for g in reversed(list(groups)):
+        if g in keys:
+            return g
+    for k in reversed(list(keys)):
+        if len(k) > 1 and k[0] == k[-1] == '"':
+            try:
+                if re.fullmatch(k[1:-1], name):
+                    return k
+            except re.error:
+                continue
+    return None
+
+
+def groups(patch: dict) -> list[str]:
+    """Under which other names a patch can be addressed."""
+    names = re.findall(r"[\w.:-]+", re.sub(r"List<\w+>", "", str(patch.get("inGroups") or "")))
+    return [n for n in names if not n.isdigit()] + [str(patch.get("type"))]
+
+
+def ranges(folder: Path) -> dict[str, tuple[int, int]]:
+    """First face and number of faces of every patch."""
+    text = re.sub(r"FoamFile\s*\{.*?\}", "", (folder / "boundary").read_text(errors="replace"), count=1, flags=re.S)
+    found = {}
+    for name, body in re.findall(r"([^\s{}()]+)\s*\{([^{}]*)\}", text):
+        start, n = re.search(r"\bstartFace\s+(\d+)", body), re.search(r"\bnFaces\s+(\d+)", body)
+        if start and n:
+            found[name] = int(start.group(1)), int(n.group(1))
+    return found
+
+
+def read_split(procs: list[Path], region: str | None = None, at: str = "constant") -> tuple[list[dict] | None, dict | None]:
+    """Patches and number of cells of a mesh in processor directories, without the cuts between the subdomains."""
+    parts = []
+    for p in procs:
+        path = polymesh_dir(p, region, at) / "boundary"
+        text = path.read_text(errors="replace") if path.is_file() else ""
+        # The collated file handler puts the files of several ranks into one, each with its length before it.
+        blocks = [text[m.end() : m.end() + int(m[1])] for m in re.finditer(r"^// [pP]rocessor\d+\s+(\d+)\s*\(", text, re.M)]
+        parts += [_patches(x) or [] for x in blocks or [text]]
+    patches = [dict(b) for b in parts[0] if not str(b["type"]).startswith("processor")]
+    for b in patches:
+        b["nFaces"] = sum(x["nFaces"] or 0 for part in parts for x in part if x["name"] == b["name"])
+    cells = [(mesh_size(p, region, at) or {}).get("nCells") for p in procs]
+    return patches or None, {"nCells": sum(cells)} if None not in cells and len(parts) == len(procs) else None
+
+
+def describe_split(n: int, at: str) -> str:
+    return f"mesh in processor*/{'' if at == 'constant' else at} ({n} subdomains), which the case itself does not have"
+
+
+def mesh_size(case_dir: Path, region: str | None = None, at: str = "constant") -> dict | None:
     """Cell/face/point counts from the `note` in the owner file header (cheap, no full read)."""
-    owner = polymesh_dir(case_dir, region) / "owner"
-    if not owner.is_file():
-        for gz in (owner.with_suffix(".gz"),):
-            if gz.is_file():
-                return {"note": "compressed mesh; run check_mesh for statistics"}
+    return sizes(polymesh_dir(case_dir, region, at))
+
+
+def sizes(folder: Path) -> dict | None:
+    try:
+        if (folder / "owner").is_file():
+            with open(folder / "owner", "rb") as f:
+                head = f.read(4096).decode(errors="replace")
+        elif (folder / "owner.gz").is_file():
+            with gzip.open(folder / "owner.gz", "rb") as f:
+                head = f.read(4096).decode(errors="replace")
+        else:
+            return None
+    except (OSError, EOFError):
         return None
-    with open(owner, "rb") as f:
-        head = f.read(4096).decode(errors="replace")
     m = re.search(r'note\s+"([^"]*)"', head)
     if not m:
         return None
@@ -71,7 +136,23 @@ _NUM = r"([-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)"
 
 
 def parse_check_mesh(text: str) -> dict:
-    """Turn checkMesh output into structured statistics, failures and advice."""
+    """Turn checkMesh output into structured statistics, failures and advice.
+
+    checkMesh goes through every time that has a mesh (snappyHexMesh and refineMesh write one per stage unless
+    -overwrite is given); the last one is what a solver would use, so report that and mention the others."""
+    starts = [(m.group(1), m.start()) for m in re.finditer(r"^Time = (\S+)", text, re.M)]
+    if len(starts) < 2:
+        return _parse_check_mesh(text)
+    blocks = [(t, text[at : starts[i + 1][1] if i + 1 < len(starts) else len(text)]) for i, (t, at) in enumerate(starts)]
+    blocks = [(t, b) for t, b in blocks if re.search(r"^\s+cells:\s+\d+", b, re.M)] or blocks
+    out = {"time": blocks[-1][0], **_parse_check_mesh(blocks[-1][1])}
+    if len(blocks) > 1:
+        earlier = [(t, _parse_check_mesh(b)) for t, b in blocks[:-1]]
+        out["meshes_at_other_times"] = [{"time": t, "cells": r["stats"].get("cells"), "verdict": r["verdict"]} for t, r in earlier][-10:]
+    return out
+
+
+def _parse_check_mesh(text: str) -> dict:
     out: dict = {}
     stats = {}
     for key in ("points", "faces", "internal faces", "cells", "boundary patches"):
@@ -113,6 +194,10 @@ def parse_check_mesh(text: str) -> dict:
     failures = [line.strip().lstrip("*") for line in text.splitlines() if line.strip().startswith("***")]
     if failures:
         out["failures"] = failures
+    # One star marks what checkMesh notes without failing the mesh: " *Number of severely non-orthogonal faces: 12."
+    noted = [line.strip().lstrip("*") for line in text.splitlines() if re.match(r"\s*\*{1,2}[^*\s]", line)]
+    if noted:
+        out["warnings"] = noted[:20]
     m = re.search(r"Failed (\d+) mesh checks", text)
     if m:
         out["verdict"] = f"FAILED {m.group(1)} mesh checks"

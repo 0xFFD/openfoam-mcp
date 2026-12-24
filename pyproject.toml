@@ -1,6 +1,6 @@
 [project]
 name = "openfoam-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "Model Context Protocol server for OpenFOAM: set up, mesh, run, monitor and visualise CFD cases from any MCP client."
 readme = "README.md"
 license = "MIT"

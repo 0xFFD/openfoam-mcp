@@ -99,9 +99,15 @@ def free_vram_mb() -> float:
 
 
 def rotation_to_x(direction):
-    d = np.asarray(direction, float)
-    d /= np.linalg.norm(d)
-    return trimesh.geometry.align_vectors(d, [1.0, 0.0, 0.0])
+    """Turn the wind onto +x: about the vertical first, then about y. The body's up stays up in any horizontal wind."""
+    x, y, z = np.asarray(direction, float) / np.linalg.norm(direction)
+    across = math.hypot(x, y)
+    yaw = -math.atan2(y, x) if across > 1e-9 else 0.0
+    pitch = math.atan2(z, across)
+    c, s, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+    m = np.eye(4)
+    m[:3, :3] = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]]) @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    return m
 
 
 def main():
@@ -115,6 +121,7 @@ def main():
     mesh = trimesh.load_mesh(p["geometry"], process=False)
     if isinstance(mesh, trimesh.Scene):
         mesh = mesh.to_geometry()
+    mesh.apply_scale(float(p.get("scale", 1.0)))
     mesh.apply_transform(rotation_to_x(p.get("direction", [1, 0, 0])))
     lo, hi = mesh.bounds
     ext = hi - lo
@@ -204,6 +211,7 @@ def main():
         "grid": shape,
         "cells": int(np.prod(shape)),
         "resolution_cells_per_body": N,
+        "body_size_m": [float(v) for v in ext],
         "dx_m": dx,
         "dt_s": dt,
         "steps": steps,

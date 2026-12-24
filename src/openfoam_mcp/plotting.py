@@ -4,23 +4,20 @@ from __future__ import annotations
 
 import io
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
+import numpy as np
+from matplotlib.figure import Figure  # not pyplot: its global state is not safe in the worker threads tools run in
 
 
 def _png(fig) -> bytes:
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
-    plt.close(fig)
     return buf.getvalue()
 
 
 def residuals(series: dict[str, tuple[list[float], list[float]]], title: str, courant=None) -> bytes:
     rows = 2 if courant else 1
-    fig, axes = plt.subplots(rows, 1, figsize=(9, 4.2 * rows), squeeze=False, sharex=True)
+    fig = Figure(figsize=(9, 4.2 * rows))
+    axes = fig.subplots(rows, 1, squeeze=False, sharex=True)
     ax = axes[0][0]
     for fld, (t, r) in sorted(series.items()):
         t_arr, r_arr = np.asarray(t, float), np.asarray(r, float)
@@ -30,7 +27,7 @@ def residuals(series: dict[str, tuple[list[float], list[float]]], title: str, co
     ax.set_ylabel("initial residual")
     ax.set_title(title)
     ax.grid(True, which="both", alpha=0.3)
-    if series:
+    if ax.lines:
         ax.legend(loc="upper right", fontsize=8, ncol=2)
     if courant:
         t, mean, mx = courant
@@ -44,13 +41,18 @@ def residuals(series: dict[str, tuple[list[float], list[float]]], title: str, co
     return _png(fig)
 
 
-def table(names: list[str], arr: np.ndarray, columns: list[str], title: str, x: str | None = None) -> bytes:
-    xi = names.index(x) if x else 0
-    fig, ax = plt.subplots(figsize=(9, 4.5))
+def table(names: list[str], arr: np.ndarray, columns: list[str], title: str, groups: list[str] | None = None) -> bytes:
+    """Columns against the first one; with `groups` (a value per row, e.g. the patch) one line per column and group."""
+    xi = 0
+    fig = Figure(figsize=(9, 4.5))
+    ax = fig.subplots()
     for c in columns:
-        ax.plot(arr[:, xi], arr[:, names.index(c)], label=c, linewidth=1.1)
+        for g in dict.fromkeys(groups) if groups else [None]:
+            sub = arr if g is None else arr[[x == g for x in groups]]
+            ax.plot(sub[:, xi], sub[:, names.index(c)], label=c if g is None else f"{c} ({g})", linewidth=1.1)
     ax.set_xlabel(names[xi])
     ax.set_title(title)
     ax.grid(True, alpha=0.3)
-    ax.legend(fontsize=8)
+    if ax.lines:
+        ax.legend(fontsize=8)
     return _png(fig)

@@ -227,7 +227,8 @@ def test_postprocessing_text_columns():
     assert names == ["Time", "patch", "min", "max", "average"]
     rep = postproc.summarize_table(names, arr, None, 10, labels)
     assert rep["rows"][0][1] == "upperWall"
-    assert rep["stats"]["max"]["max"] == pytest.approx(26.51502)
+    assert rep["stats_by"] == "patch"
+    assert rep["stats"]["lowerWall"]["max"]["max"] == pytest.approx(26.51502)
 
 
 def test_postprocessing_vector_columns(tmp_path):

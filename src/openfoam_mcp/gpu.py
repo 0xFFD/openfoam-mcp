@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from .errors import FoamError
+from .errors import RETRY_AFTER_S, FoamError
 
 WORKER = Path(__file__).with_name("_gpu_lbm.py")
 MARKER = "gpu.json"
-_PROBE = "import xlb, warp, jax; print('OFMCP_GPU_OK', jax.default_backend(), warp.__version__, xlb.__version__)"
+# Without '' on the path a file of the client's project, such as random.py, is not imported instead of the real module.
+# `-I` would do that too, but also hides packages in the user's site directory.
+_PROBE = "import sys; sys.path[:] = filter(None, sys.path); import xlb, warp, jax; print('OFMCP_GPU_OK', jax.default_backend(), warp.__version__, xlb.__version__)"
 INSTALL_HINT = (
     "The GPU engine needs an NVIDIA GPU (Linux or WSL2) and its own Python environment: run "
     "`openfoam-mcp gpu-setup` once, or point --gpu-python at an interpreter with XLB 0.3.1, JAX (CUDA) and Warp 1.8.1."
@@ -64,13 +68,13 @@ class GpuEngine:
         self.explicit = explicit
         self._python: str | None = None
         self._info: dict | None = None
-        self._error: str | None = None
+        self._error: tuple[float, str] | None = None
 
     def python(self) -> str:
         if self._python:
             return self._python
-        if self._error:
-            raise FoamError(self._error)
+        if self._error and time.monotonic() - self._error[0] < RETRY_AFTER_S:
+            raise FoamError(self._error[1])
         if self.explicit:
             candidates = [self.explicit]
         else:
@@ -94,8 +98,9 @@ class GpuEngine:
                 self._info = {"python": exe, "warp": warp_v, "xlb": xlb_v}
                 return exe
             tried.append(f"{exe}: {(p.stderr or p.stdout).strip().splitlines()[-1:] or ['no output']}")
-        self._error = INSTALL_HINT + " Tried: " + "; ".join(str(t) for t in tried)
-        raise FoamError(self._error)
+        message = INSTALL_HINT + " Tried: " + "; ".join(str(t) for t in tried)
+        self._error = (time.monotonic(), message)
+        raise FoamError(message)
 
     def info(self) -> dict:
         out: dict = {"devices": nvidia_smi()}
@@ -108,7 +113,7 @@ class GpuEngine:
 
 
 def nvidia_smi() -> list[dict]:
-    exe = shutil.which("nvidia-smi")
+    exe = shutil.which("nvidia-smi") or shutil.which("nvidia-smi", path="/usr/lib/wsl/lib")
     if not exe:
         return []
     try:
@@ -120,7 +125,8 @@ def nvidia_smi() -> list[dict]:
     for line in p.stdout.strip().splitlines():
         parts = [x.strip() for x in line.split(",")]
         if len(parts) == 3:
-            out.append({"name": parts[0], "memory_total_mb": int(float(parts[1])), "memory_free_mb": int(float(parts[2]))})
+            total, free = (int(float(v)) if v.replace(".", "", 1).isdigit() else None for v in parts[1:])  # "[N/A]" on some
+            out.append({"name": parts[0], "memory_total_mb": total, "memory_free_mb": free})
     return out
 
 
@@ -148,14 +154,44 @@ def encode(frames: list[Path], target: Path, fps: int) -> Path:
     if not frames:
         raise FoamError("No frames to encode.")
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.suffix == ".gif":
-        imgs = [imageio.imread(f) for f in frames]
-        imageio.mimsave(target, imgs, duration=1000 / fps, loop=0)
-    else:
-        with imageio.get_writer(target, fps=fps, codec="libx264", quality=8, macro_block_size=2, pixelformat="yuv420p") as w:
-            for f in frames:
-                w.append_data(imageio.imread(f)[..., :3])
+    # Someone may be playing the previous video, and a failure must not leave half a file under its name.
+    part = target.with_name(f".{target.stem}-{secrets.token_hex(3)}{target.suffix}")
+    try:
+        if target.suffix == ".gif":
+            # GIF compresses poorly and all frames are held in memory at once: 900 px is plenty for a chat.
+            imageio.mimsave(part, [_shrunk(f, 900) for f in frames], duration=1000 / fps, loop=0)
+        else:
+            with imageio.get_writer(part, fps=fps, codec="libx264", quality=8, macro_block_size=2, pixelformat="yuv420p") as w:
+                for f in frames:
+                    w.append_data(imageio.imread(f)[..., :3])
+        part.replace(target)
+    finally:
+        part.unlink(missing_ok=True)
     return target
+
+
+def stack(pictures: list[Path], target: Path) -> Path:
+    """Put pictures of the same width below each other."""
+    from PIL import Image
+
+    imgs = [Image.open(p).convert("RGB") for p in pictures]
+    sheet = Image.new("RGB", (max(i.width for i in imgs), sum(i.height for i in imgs)), (255, 255, 255))
+    top = 0
+    for im in imgs:
+        sheet.paste(im, (0, top))
+        top += im.height
+    sheet.save(target)
+    return target
+
+
+def _shrunk(frame: Path, width: int):
+    import numpy as np
+    from PIL import Image
+
+    im = Image.open(frame).convert("RGB")
+    if im.width > width:
+        im = im.resize((width, round(im.height * width / im.width)), Image.LANCZOS)
+    return np.asarray(im)
 
 
 def contact_sheet(frames: list[Path], n: int = 4) -> bytes:
@@ -164,7 +200,8 @@ def contact_sheet(frames: list[Path], n: int = 4) -> bytes:
 
     from PIL import Image
 
-    picks = [frames[round(i * (len(frames) - 1) / max(n - 1, 1))] for i in range(min(n, len(frames)))]
+    n = min(n, len(frames))
+    picks = [frames[round(i * (len(frames) - 1) / max(n - 1, 1))] for i in range(n)]
     imgs = [Image.open(p).convert("RGB") for p in picks]
     w, h = imgs[0].size
     scale = 800 / w

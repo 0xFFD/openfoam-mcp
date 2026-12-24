@@ -3,10 +3,25 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .paths import from_windows
+
 DEFAULT_WORKSPACE = Path.home() / "openfoam-mcp" / "cases"
+
+
+def _split_paths(value: str) -> list[str]:
+    """A PATH-like list, which under WSL may hold Windows paths with a colon of their own (`/data:C:\\models`)."""
+    if os.pathsep != ":":
+        return [p for p in value.split(os.pathsep) if p]
+    return re.findall(r"(?:(?<![^:;])[A-Za-z]:[\\/])?[^:;]+", value)
+
+
+def _flag(name: str) -> bool:
+    """A boolean environment variable: unset, empty, 0, false, no and off are False."""
+    return os.environ.get(name, "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
 @dataclass
@@ -31,13 +46,19 @@ class Settings:
     # Default seconds a tool waits for a job before handing back a job id.
     wait_seconds: float = 45.0
 
+    def resolve(self) -> Settings:
+        """Absolute, symlink-free directories: jobs run elsewhere, and cases are compared by path."""
+        self.workspace = self.workspace.expanduser().resolve()
+        self.extra_roots = [p.expanduser().resolve() for p in self.extra_roots]
+        return self
+
     @classmethod
     def from_env(cls) -> Settings:
         s = cls()
         if v := os.environ.get("OPENFOAM_MCP_WORKSPACE"):
-            s.workspace = Path(v).expanduser()
+            s.workspace = Path(from_windows(v)).expanduser()
         if v := os.environ.get("OPENFOAM_MCP_ROOTS"):
-            s.extra_roots = [Path(p).expanduser() for p in v.split(os.pathsep) if p]
+            s.extra_roots = [Path(from_windows(p)).expanduser() for p in _split_paths(v)]
         s.bashrc = os.environ.get("OPENFOAM_MCP_BASHRC") or None
         s.launcher = os.environ.get("OPENFOAM_MCP_LAUNCHER") or None
         s.container = os.environ.get("OPENFOAM_MCP_CONTAINER") or None
@@ -45,10 +66,13 @@ class Settings:
         s.container_cli = os.environ.get("OPENFOAM_MCP_CONTAINER_CLI") or None
         s.paraview_python = os.environ.get("OPENFOAM_MCP_PARAVIEW_PYTHON") or None
         s.gpu_python = os.environ.get("OPENFOAM_MCP_GPU_PYTHON") or None
-        if os.environ.get("OPENFOAM_MCP_NO_SCRIPTS"):
+        if _flag("OPENFOAM_MCP_NO_SCRIPTS"):
             s.allow_scripts = False
         if v := os.environ.get("OPENFOAM_MCP_WAIT_SECONDS"):
-            s.wait_seconds = float(v)
+            try:
+                s.wait_seconds = float(v)
+            except ValueError:
+                raise SystemExit(f"OPENFOAM_MCP_WAIT_SECONDS must be a number of seconds, not {v!r}.") from None
         return s
 
     @property

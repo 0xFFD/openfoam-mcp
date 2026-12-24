@@ -8,12 +8,14 @@ tutorial mirroring - runs without Docker.
 
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
 
+from openfoam_mcp import gpu
 from openfoam_mcp import jobs as jobs_mod
 from openfoam_mcp.errors import FoamError
 from openfoam_mcp.foam import ContainerRunner, FoamEnv, find_bashrc, launcher_env, source_bashrc
@@ -26,12 +28,13 @@ case "$cmd" in
   start|run) echo fake ;;
   exec)
     wd=""
+    vars=()
     while [[ "$1" == -* ]]; do
-      case "$1" in -w) wd=$2; shift 2 ;; -e) shift 2 ;; *) shift ;; esac
+      case "$1" in -w) wd=$2; shift 2 ;; -e) vars+=("$2"); shift 2 ;; *) shift ;; esac
     done
     shift  # container name
     [ -n "$wd" ] && cd "$wd"
-    exec env -i HOME=/tmp PATH=/usr/bin:/bin "$@" ;;
+    exec env -i HOME=/tmp PATH=/usr/bin:/bin "${vars[@]}" "$@" ;;
   cp) cp -r "${1#*:}" "$2" ;;
   *) echo "unsupported: $cmd" >&2; exit 2 ;;
 esac
@@ -85,6 +88,47 @@ def test_launcher(fake_install, tmp_path):
     assert "fakeSolver" in foam.apps and foam.origin.startswith("launcher")
 
 
+def test_modules_in_the_current_directory_are_not_imported(fake_install, tmp_path, monkeypatch):
+    """The server runs in the client's project, which may have a json.py of its own."""
+    (tmp_path / "project").mkdir()
+    (tmp_path / "project" / "json.py").write_text("raise SystemExit('shadowed')\n")
+    monkeypatch.chdir(tmp_path / "project")
+    launcher = tmp_path / "openfoam"
+    launcher.write_text(f'#!/bin/bash\nsource {fake_install}/etc/bashrc\nexec bash -c "$2"\n')
+    launcher.chmod(0o755)
+    for env in (source_bashrc(str(fake_install / "etc" / "bashrc")), launcher_env(str(launcher))):
+        assert env["WM_PROJECT_VERSION"] == "99"
+    (tmp_path / "project" / "xlb.py").write_text("print('shadowed')\n")
+    probe = subprocess.run([sys.executable, "-c", gpu._PROBE], capture_output=True, text=True)
+    assert "shadowed" not in probe.stdout + probe.stderr
+
+
+@pytest.mark.parametrize("option", ["-writePrecision", "-precision", None])
+@pytest.mark.parametrize("container", [False, True])
+def test_dictionaries_keep_their_digits(fake_install, fake_docker, tmp_path, option, container):
+    """foamDictionary rounds every number of the file to 6 digits unless told otherwise, by an option old versions lack."""
+    app = fake_install / "platforms" / "bin" / "foamDictionary"
+    app.write_text(f'#!/bin/sh\necho "$*" >> {tmp_path}/calls\necho "  -entry <name>"\necho "  {option or ""} <digits>"\n')
+    app.chmod(0o755)
+    bashrc = str(fake_install / "etc" / "bashrc")
+    runner = ContainerRunner(fake_docker, "fake", bashrc) if container else None
+    foam = FoamEnv(runner.load_env(), "container fake", runner) if container else FoamEnv(source_bashrc(bashrc))
+    (tmp_path / "d").write_text("n 1;\n")
+    for _ in range(2):
+        foam.dictionary(["d", "-entry", "n", "-set", "2"], tmp_path)
+    call = "d -entry n -set 2" + (f" {option} 15" if option else "")
+    assert (tmp_path / "calls").read_text().splitlines() == ["-help", call, call]
+    assert foam.runner.is_script(foam.apps["foamDictionary"]) and not foam.runner.is_script(str(tmp_path / "d"))
+
+
+def test_dictionaries_with_code_are_not_destroyed(fake_install, tmp_path):
+    foam = FoamEnv(source_bashrc(str(fake_install / "etc" / "bashrc")))
+    foam._digits = []
+    (tmp_path / "d").write_text("n 1;\nzone\n{\n    #codeDict\n    {\n    }\n}\nlast 1;\n")
+    with pytest.raises(FoamError, match="write_file"):
+        foam.dictionary(["d", "-entry", "n", "-set", "2"], tmp_path)
+
+
 def test_job_lifecycle_and_kill(fake_install, tmp_path):
     foam = FoamEnv(source_bashrc(str(fake_install / "etc" / "bashrc")))
     case = tmp_path / "case"
@@ -113,8 +157,12 @@ def test_job_lifecycle_and_kill(fake_install, tmp_path):
 def test_proc_start_ps_fallback(monkeypatch):
     real_exists = Path.exists
     monkeypatch.setattr(Path, "exists", lambda self: False if str(self) == "/proc/self/stat" else real_exists(self))
+    real_run, calls = subprocess.run, []
+    monkeypatch.setattr(jobs_mod.subprocess, "run", lambda argv, **kw: calls.append(argv) or real_run(argv, **kw))
     assert jobs_mod._proc_start(os.getpid())
     assert jobs_mod._proc_start(2**22 + 12345) is None
+    # On macOS all that follows the first "=" is the column's header, other columns included. Linux does not mind.
+    assert calls and not [x for argv in calls for x in argv if "," in x.partition("=")[2]]
 
 
 @pytest.fixture
@@ -137,7 +185,12 @@ def test_container_runner(fake_install, fake_docker, tmp_path):
     assert runner.which("fakeSolver") == foam.apps["fakeSolver"]
     # Commands get their arguments verbatim; the bashrc sourced before them gets none.
     assert foam.run(["printf", "<%s>", "a b", "x=1", ""], cwd=tmp_path).stdout == "<a b><x=1><>"
-    assert sourced_with(fake_install) == ["[]"] * 4  # load_env, run_app, which, run
+    assert foam.run(["pwd"], cwd=tmp_path).stdout.strip() == str(tmp_path)
+    assert sourced_with(fake_install) == ["[]"]  # once: later commands are given the variables, which is much faster
+    assert not [v for v in runner._exports if v.startswith(("HOME=", "PWD=", "SHLVL="))]
+    # A runner that has not read the environment yet sources the file for each command.
+    fresh = ContainerRunner(fake_docker, "fake", str(fake_install / "etc" / "bashrc"))
+    assert fresh.which("fakeSolver") == foam.apps["fakeSolver"] and len(sourced_with(fake_install)) == 2
     # tutorials are mirrored to a host cache
     assert (foam.tutorials / "demo" / "system" / "controlDict").is_file()
     assert foam.tutorials.is_relative_to(tmp_path / "cache")

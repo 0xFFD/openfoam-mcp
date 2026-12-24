@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -34,14 +36,14 @@ def windows_dirs() -> dict[str, Path] | None:
     if not in_wsl() or not shutil.which("cmd.exe"):
         return None
     try:
+        # /u: UTF-16 output, since the console code page cannot express every user name.
         out = subprocess.run(
-            ["cmd.exe", "/c", "echo %USERPROFILE%& echo %APPDATA%"],
-            capture_output=True, text=True, timeout=20, cwd="/mnt/c",
-        ).stdout.splitlines()
+            ["cmd.exe", "/u", "/c", "echo %USERPROFILE%& echo %APPDATA%"], capture_output=True, timeout=20, cwd="/mnt/c",
+        ).stdout.decode("utf-16-le").splitlines()
         prof, appdata = out[0].strip(), out[1].strip()
         conv = lambda w: Path(subprocess.run(["wslpath", "-u", w], capture_output=True, text=True).stdout.strip())  # noqa: E731
         return {"home": conv(prof), "appdata": conv(appdata)}
-    except (OSError, IndexError, subprocess.TimeoutExpired):
+    except (OSError, IndexError, UnicodeError, subprocess.TimeoutExpired):
         return None
 
 
@@ -56,11 +58,13 @@ class Launch:
 
 
 def launch(server_args: list[str], windows: bool) -> Launch:
-    base = ["-m", "openfoam_mcp", "serve", *server_args]
+    # Clients start servers in the open project's directory, from which `python -m` would import modules first.
+    script = Path(sys.executable).with_name("openfoam-mcp")
+    argv = [str(script)] if os.access(script, os.X_OK) else [sys.executable, "-m", "openfoam_mcp"]
+    argv += ["serve", *server_args]
     if windows:
-        distro = os.environ.get("WSL_DISTRO_NAME") or "Ubuntu"
-        return Launch("wsl.exe", ["-d", distro, "--exec", sys.executable, *base])
-    return Launch(sys.executable, base)
+        argv = ["wsl.exe", "-d", os.environ.get("WSL_DISTRO_NAME") or "Ubuntu", "--exec", *argv]
+    return Launch(argv[0], argv[1:])
 
 
 # ---------------------------------------------------------------- clients
@@ -117,53 +121,160 @@ def entry_for(fmt: str, spec: Launch) -> dict:
         return {"type": "local", "command": spec.argv, "enabled": True}
     if fmt == "gemini":
         return {"command": spec.command, "args": spec.args, "timeout": 600000}
+    if fmt == "codex":
+        return {"command": spec.command, "args": spec.args, "startup_timeout_sec": 30, "tool_timeout_sec": 600}
     return {"command": spec.command, "args": spec.args}
 
 
-def snippet(t: Target, spec: Launch) -> str:
-    if t.fmt == "codex":
-        doc = tomlkit.document()
-        doc.add("mcp_servers", {NAME: _codex_table(spec)})
-        return tomlkit.dumps(doc)
-    key = {"vscode": "servers", "opencode": "mcp"}.get(t.fmt, "mcpServers")
-    fmt = "gemini" if t.key == "gemini" else t.fmt
-    return json.dumps({key: {NAME: entry_for(fmt, spec)}}, indent=2)
+def _section(t: Target) -> str:
+    return {"vscode": "servers", "opencode": "mcp", "codex": "mcp_servers"}.get(t.fmt, "mcpServers")
 
 
-def _codex_table(spec: Launch):
-    tbl = tomlkit.table()
-    tbl.add("command", spec.command)
-    tbl.add("args", spec.args)
-    tbl.add("startup_timeout_sec", 30)
-    tbl.add("tool_timeout_sec", 600)
-    tbl.add(tomlkit.nl())
-    return tbl
+# How the server is started or reached, for which there is a new way. `command` and `url` in one entry would contradict each other.
+_REPLACED = {
+    "command", "args", "type", "url", "httpUrl", "serverUrl", "headers", "http_headers", "env_http_headers", "bearer_token",
+    "bearer_token_env_var", "oauth", "oauth_resource",
+}
+
+
+def _new_entry(t: Target, spec: Launch, old: dict | None = None) -> dict:
+    return {**entry_for("gemini" if t.key == "gemini" else t.fmt, spec), **_settings(old)}
+
+
+def _settings(entry: dict | None) -> dict:
+    """What the user has set in an entry: environment, disabled tools, approvals, timeouts, ..."""
+    return {k: v for k, v in (entry or {}).items() if k not in _REPLACED and v not in ({}, None)}
+
+
+def _options(entry: dict | None) -> list[str]:
+    """The options with which an entry starts the server."""
+    parts = [(entry or {}).get(k) for k in ("command", "args")]
+    argv = [str(x) for part in parts for x in (part if isinstance(part, list) else [part]) if x is not None]
+    at = next((i for i, x in enumerate(argv) if x == "serve"), None)
+    if at is None:  # `serve` may be left out
+        at = next((i for i, x in enumerate(argv) if re.search(r"(^|[/\\])openfoam[-_]mcp(\.exe)?$", x)), len(argv))
+    first = next((i for i in range(at, len(argv)) if argv[i].startswith("--")), len(argv))
+    return argv[first:]
+
+
+def snippet(t: Target, spec: Launch, old: dict | None = None) -> str:
+    entry = _new_entry(t, spec, old)
+    text = tomlkit.dumps if t.fmt == "codex" else lambda d: json.dumps(d, indent=2)
+    return text({_section(t): {NAME: entry}})
 
 
 # ---------------------------------------------------------------- writing
 
 
+def _write_private(path: Path, data: bytes, like: Path) -> None:
+    """Write a file with the permissions of `like`: client configs often hold API keys and are mode 0600."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    try:
+        os.chmod(path, like.stat().st_mode & 0o777 if like.exists() else 0o600)
+    except OSError:
+        pass  # Windows drives mounted in WSL have no POSIX permissions
+
+
 def _backup(path: Path) -> None:
+    path = path.resolve()
     bak = path.with_name(path.name + ".bak-openfoam-mcp")
     if path.exists() and not bak.exists():
-        # Contents only: copying metadata fails with EPERM on Windows drives mounted in WSL.
-        shutil.copyfile(path, bak)
+        _write_private(bak, path.read_bytes(), path)
 
 
 def _atomic_write(path: Path, text: str) -> None:
+    path = path.resolve()  # keep a symlink (dotfiles managers) and update the file it points to
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp-openfoam-mcp")
-    tmp.write_text(text, encoding="utf-8")
+    _write_private(tmp, text.encode("utf-8"), path)
     os.replace(tmp, path)
 
 
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8-sig") if path.exists() else ""  # Windows editors may add a BOM
+
+
 def _load_json(path: Path) -> dict:
-    if not path.exists() or not path.read_text(encoding="utf-8").strip():
+    text = _read(path)
+    if not text.strip():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(text)
     except json.JSONDecodeError as e:
-        raise ValueError(f"{path} is not plain JSON ({e}); add the snippet by hand") from None
+        raise ValueError(f"{path} is not plain JSON ({e})") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} does not hold a JSON object")
+    return data
+
+
+def _entry(t: Target) -> dict | None:
+    """The entry of this server in a client's config, None if there is none."""
+    data = tomlkit.parse(_read(t.path)).unwrap() if t.fmt == "codex" else _load_json(t.path)
+    section = data.get(_section(t))
+    entry = section.get(NAME) if isinstance(section, dict) else None
+    return entry if entry is None or isinstance(entry, dict) else {}
+
+
+# [mcp_servers.openfoam] and its sub-tables
+_CODEX_HEADER = re.compile(rf"""\s*\[\s*(["']?)mcp_servers\1\s*\.\s*(["']?){NAME}\2\s*[.\]]""")
+
+
+def _parse_toml(text: str) -> dict | None:
+    """The content of a TOML text, None if it is not valid."""
+    try:
+        return tomlkit.parse(text).unwrap()
+    except tomlkit.exceptions.TOMLKitError:
+        return None
+
+
+def _comments_below(table: str) -> str:
+    """The blank and comment lines at the end of a table: they belong to what follows it."""
+    lines = table.splitlines(keepends=True)
+    n = len(lines)
+    while n and lines[n - 1].strip()[:1] in ("", "#"):
+        n -= 1
+    return "".join(lines[n:])
+
+
+def _codex_edit(text: str, new: str) -> str:
+    """A Codex config with our entry replaced by `new`, or removed if that is empty, and the rest as it was.
+
+    Works on lines: assigning to a tomlkit document loses neighbouring tables, keys and comments in some layouts.
+    """
+    kept, ours, at = "", "", None
+    for line in text.splitlines(keepends=True):
+        mine = bool(_CODEX_HEADER.match(line))
+        # The text before a header is valid; a line that looks like one may be part of a multi-line value.
+        if (mine or ours) and line.lstrip().startswith("[") and _parse_toml(kept + ours) is not None:
+            kept, ours = kept + _comments_below(ours), ""
+            if mine:
+                at, ours = len(kept) if at is None else at, line
+                continue
+        if ours:
+            ours += line
+        else:
+            kept += line
+    kept += _comments_below(ours)
+    doc = tomlkit.parse(kept)
+    if NAME in doc.get("mcp_servers", {}):  # written with dotted keys or as an inline table
+        del doc["mcp_servers"][NAME]
+        kept, at = tomlkit.dumps(doc), None
+    at = len(kept) if at is None else at
+    edited = "\n\n".join(filter(None, (kept[:at].rstrip("\n"), new.strip("\n"), kept[at:].strip("\n"))))
+    edited += "\n" if edited else ""
+
+    def others(content: dict | None) -> dict | None:
+        if content and isinstance(servers := content.get("mcp_servers"), dict):
+            servers.pop(NAME, None)
+            if not servers:
+                del content["mcp_servers"]
+        return content
+
+    if others(_parse_toml(edited)) != others(_parse_toml(text)):
+        raise ValueError("its layout does not allow this change without touching other settings")
+    return edited
 
 
 def _claude_cli(win: bool) -> list[str] | None:
@@ -174,46 +285,41 @@ def _claude_cli(win: bool) -> list[str] | None:
 
 
 def apply(t: Target, spec: Launch, remove: bool = False) -> str:
+    entry = _entry(t)
     if t.fmt == "claude-code":
         cli = _claude_cli(t.windows)
-        if cli:
+        if cli and (remove or not _settings(entry)):  # `claude mcp add` would drop them
+            if entry is not None or not remove:
+                _backup(t.path)
             kw = {"capture_output": True, "text": True, "timeout": 60}
             if t.windows:
                 kw["cwd"] = "/mnt/c"
-            subprocess.run([*cli, "mcp", "remove", "--scope", "user", NAME], **kw)
-            if remove:
+            r = subprocess.run([*cli, "mcp", "remove", "--scope", "user", NAME], **kw)
+            if remove and r.returncode == 0:
                 return "removed (claude mcp remove)"
-            r = subprocess.run([*cli, "mcp", "add", "--scope", "user", NAME, "--", *spec.argv], **kw)
-            if r.returncode == 0:
-                return "added (claude mcp add --scope user)"
+            if not remove:
+                r = subprocess.run([*cli, "mcp", "add", "--scope", "user", NAME, "--", *spec.argv], **kw)
+                if r.returncode == 0:
+                    return "added (claude mcp add --scope user)"
         # Fall back to editing ~/.claude.json directly.
+    if remove and entry is None:
+        return "not present"
     if t.fmt == "codex":
-        doc = tomlkit.parse(t.path.read_text(encoding="utf-8")) if t.path.exists() else tomlkit.document()
-        servers = doc.get("mcp_servers")
-        if remove:
-            if servers is None or NAME not in servers:
-                return "not present"
-            del servers[NAME]
-        else:
-            if servers is None:
-                servers = tomlkit.table(is_super_table=True)
-                doc.add("mcp_servers", servers)
-            # Item assignment also works when the [mcp_servers.*] tables are scattered through the file
-            # (tomlkit then returns an out-of-order proxy without .add()).
-            servers[NAME] = _codex_table(spec)
+        text = _codex_edit(_read(t.path), "" if remove else snippet(t, spec, entry))
         _backup(t.path)
-        _atomic_write(t.path, tomlkit.dumps(doc))
+        _atomic_write(t.path, text)
         return "removed" if remove else "written"
 
     data = _load_json(t.path)
-    key = {"vscode": "servers", "opencode": "mcp"}.get(t.fmt, "mcpServers")
-    section = data.setdefault(key, {})
+    key = _section(t)
+    section = data.get(key) or {}
+    if not isinstance(section, dict):
+        raise ValueError(f'"{key}" in {t.path} is not an object')
+    data[key] = section
     if remove:
-        if NAME not in section:
-            return "not present"
         del section[NAME]
     else:
-        section[NAME] = entry_for("gemini" if t.key == "gemini" else t.fmt, spec)
+        section[NAME] = _new_entry(t, spec, entry)
     if t.fmt == "opencode":
         data.setdefault("$schema", "https://opencode.ai/config.json")
     _backup(t.path)
@@ -240,15 +346,24 @@ def run_install(clients: list[str] | None, server_args: list[str], dry_run: bool
         return 1
     rc = 0
     for t in chosen:
-        spec = launch(server_args, t.windows)
-        if dry_run:
-            print(f"\n# {t.describe()}\n{snippet(t, spec)}")
-            continue
+        spec, old, note = launch(server_args, t.windows), None, ""
         try:
-            print(f"{'-' if remove else '+'} {t.describe()}: {apply(t, spec, remove)}")
-        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            old = _entry(t)
+            before = [] if remove else _options(old)
+            if before and not server_args:
+                spec = launch(before, t.windows)
+                note = f"; the options it had are kept: {shlex.join(before)} (`openfoam-mcp uninstall` first drops them)"
+            elif not set(before) <= set(server_args):
+                note = f"; the options it had are replaced: {shlex.join(before)}"
+            if dry_run and not remove:
+                print(f"\n# {t.describe()}{note}\n{snippet(t, spec, old)}")
+            elif dry_run:
+                print(f"- {t.describe()}: {'not present' if old is None else 'would remove ' + NAME}")
+            else:
+                print(f"{'-' if remove else '+'} {t.describe()}: {apply(t, spec, remove)}{note}")
+        except Exception as e:  # one unusual config must not keep the other clients from being set up
             rc = 1
-            print(f"! {t.describe()}: {e}\n{snippet(t, spec)}")
+            print(f"! {t.describe()}: {e}; " + (f"remove {NAME!r} by hand" if remove else f"add this by hand:\n{snippet(t, spec, old)}"))
     if not dry_run and not remove:
         print("\nRestart the client(s) to load the 'openfoam' server.")
     return rc

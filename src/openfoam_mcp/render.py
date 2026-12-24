@@ -7,9 +7,10 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
-from .errors import FoamError
+from .errors import RETRY_AFTER_S, FoamError
 
 SCRIPT = Path(__file__).with_name("_pv_render.py")
 _DIST = "/usr/lib/python3/dist-packages"
@@ -27,7 +28,7 @@ class ParaView:
         self.explicit = explicit
         self.base_env = base_env
         self._resolved: tuple[list[str], dict[str, str], str] | None = None
-        self._error: str | None = None
+        self._error: tuple[float, str] | None = None
 
     def _interpreters(self):
         env = dict(self.base_env)
@@ -76,8 +77,8 @@ class ParaView:
     def resolve(self) -> tuple[list[str], dict[str, str], str]:
         if self._resolved:
             return self._resolved
-        if self._error:
-            raise FoamError(self._error)
+        if self._error and time.monotonic() - self._error[0] < RETRY_AFTER_S:
+            raise FoamError(self._error[1])
         tried = []
         probe = SCRIPT.with_name("_pv_probe.py")
         for prefix, argv, env in self._candidates():
@@ -94,12 +95,13 @@ class ParaView:
                     return self._resolved
             last = (p.stderr or p.stdout).strip().splitlines()[-1:] or [f"exit {p.returncode}"]
             tried.append(f"{' '.join(prefix + argv[:1])}: {last[0][:160]}")
-        self._error = (
+        message = (
             "No working ParaView found (needed for render). Install ParaView with Python support "
             "(`sudo apt install paraview python3-paraview`), plus `xvfb` on machines without a display, "
             "or pass --paraview-python. Tried: " + "; ".join(tried)
         )
-        raise FoamError(self._error)
+        self._error = (time.monotonic(), message)
+        raise FoamError(message)
 
     @property
     def available(self) -> bool:

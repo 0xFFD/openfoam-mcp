@@ -5,10 +5,6 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Fixed
-- macOS, and cases on a Windows drive in WSL: particle data computed in parallel counted as not reconstructed for ever, as the
-  disk also finds `lagrangian` under the name `Lagrangian`, so that `clean_case` and a new decomposition were refused.
-
 ## [0.3.0] - 2026-12-24
 
 Five new tools, parallel runs that do not lose or ignore data, and many corrections on both OpenFOAM lines.
@@ -162,6 +158,9 @@ Upgrading from 0.2.0:
   you have set (disabled tools, approvals, timeouts, `env`) and, unless new ones are given, server options such as
   `--no-scripts` and `--root`; these used to be dropped without a word.
 - `uninstall --dry-run` says what it would remove.
+- macOS, and cases on a Windows drive in WSL: particle data computed in parallel counted as not reconstructed for ever, as the
+  disk also finds `lagrangian` under the name `Lagrangian`, so that `clean_case` and a new decomposition were refused. Only the
+  first `v0.3.0` tag had this; it was replaced on the same day.
 
 ## [0.2.0] - 2026-12-13
 
